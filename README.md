@@ -1,5 +1,7 @@
 # hcpy Dishwasher Card
 
+[![GitHub stars](https://img.shields.io/github/stars/KindOfNerdy/hcpy-dishwasher-card?style=social)](https://github.com/KindOfNerdy/hcpy-dishwasher-card)
+
 A Lovelace card for Bosch and Siemens dishwashers that talk to Home Assistant **locally**, through [hcpy](https://github.com/hcpy2-0/hcpy) (the HomeConnect2MQTT app) and MQTT discovery – no Home Connect cloud needed. Unofficial; not affiliated with or endorsed by BSH, Bosch, Siemens or Home Connect, product names are trademarks of their respective owners.
 
 <img src="docs/screenshot-en.png" alt="The card while a program runs and when the dishwasher is ready" width="640">
@@ -114,4 +116,4 @@ All of this only works because [hcpy](https://github.com/hcpy2-0/hcpy) talks to 
 
 ## Support
 
-If this saves you time, you can [buy me a coffee on Ko-fi](https://ko-fi.com/kindofnerdy) ☕
+If this saves you time, a ⭐ on GitHub helps others find the card. And if you like, you can [buy me a coffee on Ko-fi](https://ko-fi.com/kindofnerdy) ☕
