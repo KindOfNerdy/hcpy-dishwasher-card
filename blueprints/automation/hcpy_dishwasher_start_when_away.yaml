@@ -7,8 +7,9 @@ blueprint:
 
 
     Arm it by switching a toggle helper on; it switches off again once the
-    start is done. Switching the helper off before everyone has left cancels
-    the start. Show the helper in the card with
+    start is done, also when you start the dishwasher yourself. Switching the
+    helper off before everyone has left cancels the start. An armed start
+    survives a restart of Home Assistant. Show the helper in the card with
     `starter_entity`.
   domain: automation
   author: KindOfNerdy
@@ -102,7 +103,10 @@ blueprint:
           selector:
             action: {}
 
-mode: parallel
+# Nothing waits in the background for everyone to leave: each trigger checks from scratch, so a
+# restart loses nothing. Queued, so triggers in quick succession start the dishwasher only once –
+# the first run switches the helper off, the next ones find it off and end.
+mode: queued
 max: 5
 
 variables:
@@ -113,26 +117,73 @@ variables:
   remote_start: !input remote_start
   selected_program: !input selected_program
   power: !input power
+  nobody_home: ["off", "not_home", "0"]
+  no_value: ["unknown", "unavailable", ""]
 
 triggers:
   - trigger: state
     entity_id: !input starter
     from: "off"
     to: "on"
+    id: armed
+  - trigger: state
+    entity_id: !input presence
+    to: ["off", "not_home", "0"]
+  - trigger: homeassistant
+    event: start
+    id: restarted
+  - trigger: state
+    entity_id: !input operation_state
+    to: ["Run", "DelayedStart"]
+    id: running
+
+conditions:
+  - condition: state
+    entity_id: !input starter
+    state: "on"
 
 actions:
-  - variables:
-      message: "The dishwasher starts as soon as nobody is home. Add a tab and close the door."
-  - choose: []
-    default: !input armed_action
-
-  # Wait until nobody is home – or until the helper is switched off again (no start).
-  - wait_template: "{{ is_state(starter, 'off') or states(presence) in ['off', 'not_home', '0'] }}"
+  # Started by hand: the start is done, so a helper left on must not start it again later.
+  # Nobody home after a restart is left to the check further down, which also reports it.
   - if:
+      - condition: trigger
+        id: [running, restarted]
       - condition: template
-        value_template: "{{ is_state(starter, 'off') }}"
+        value_template: "{{ states(operation_state) in ['Run', 'DelayedStart'] }}"
+      - condition: or
+        conditions:
+          - condition: trigger
+            id: running
+          - condition: template
+            value_template: "{{ states(presence) not in nobody_home }}"
     then:
-      - stop: Start cancelled (helper switched off)
+      - action: input_boolean.turn_off
+        target:
+          entity_id: !input starter
+      - stop: Already started
+
+  - if:
+      - condition: trigger
+        id: armed
+    then:
+      - variables:
+          message: "The dishwasher starts as soon as nobody is home. Add a tab and close the door."
+      - choose: []
+        default: !input armed_action
+
+  # Go on only while the helper is on and nobody is home; otherwise a later trigger checks again.
+  # Asked again after each wait, as either can change in the meantime.
+  - condition: template
+    value_template: "{{ is_state(starter, 'on') and states(presence) in nobody_home }}"
+
+  # Right after a restart the dishwasher has no values yet.
+  - wait_template: >-
+      {{ states(power) not in no_value
+         or not (is_state(starter, 'on') and states(presence) in nobody_home) }}
+    timeout:
+      minutes: 2
+  - condition: template
+    value_template: "{{ is_state(starter, 'on') and states(presence) in nobody_home }}"
 
   # The helper stays on until the start is done, so a "preselect when switched on"
   # automation leaves the settings for this start alone.
@@ -143,9 +194,32 @@ actions:
       - action: switch.turn_on
         target:
           entity_id: !input power
-  - wait_template: "{{ is_state(operation_state, 'Ready') }}"
+  - wait_template: >-
+      {{ (is_state(operation_state, 'Ready')
+          and states(door) not in no_value
+          and states(remote_start) not in no_value
+          and states(selected_program) not in no_value)
+         or not (is_state(starter, 'on') and states(presence) in nobody_home) }}
     timeout:
       seconds: 60
+  - condition: template
+    value_template: "{{ is_state(starter, 'on') and states(presence) in nobody_home }}"
+
+  # The restart came right after the start was sent: it is running, only the helper is still on.
+  - if:
+      - condition: trigger
+        id: restarted
+      - condition: template
+        value_template: "{{ states(operation_state) in ['Run', 'DelayedStart'] }}"
+    then:
+      - action: input_boolean.turn_off
+        target:
+          entity_id: !input starter
+      - variables:
+          message: "The dishwasher is already running or set to start later."
+      - choose: []
+        default: !input started_action
+      - stop: Already started
 
   # Check what a start needs, so a failed start gets a reason instead of silence.
   - variables:
@@ -154,7 +228,7 @@ actions:
         {% if not is_state(operation_state, 'Ready') %}The dishwasher is not ready ({{ states(operation_state) }}).
         {%- elif not is_state(door, 'Closed') %}The dishwasher door is not closed.
         {%- elif not is_state(remote_start, 'on') %}Remote start is not allowed on the dishwasher.
-        {%- elif program in ['unknown', 'unavailable', ''] %}No program is selected on the dishwasher.
+        {%- elif program in no_value %}No program is selected on the dishwasher.
         {%- endif %}
   - if:
       - condition: template

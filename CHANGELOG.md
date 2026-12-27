@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.8
+- "Start when nobody is home" blueprint: an armed start survives a restart of Home Assistant (re-import the blueprint to get it)
+- Same blueprint: starting the dishwasher by hand switches the helper off, so it does not start again later
+
 ## 0.1.7
 - The icon of the starter chip and entity ids are escaped before they go into the card's HTML
 

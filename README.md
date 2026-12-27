@@ -71,7 +71,7 @@ tap_action:
 
 ## Start when nobody is home
 
-The card shows what is set on the dishwasher – program, options and delayed start. With a toggle helper and the blueprint below, the dishwasher starts with exactly these settings as soon as everyone has left. Switching the helper off before then cancels the start.
+The card shows what is set on the dishwasher – program, options and delayed start. With a toggle helper and the blueprint below, the dishwasher starts with exactly these settings as soon as everyone has left. Switching the helper off before then cancels the start. Starting the dishwasher yourself switches the helper off as well. A restart of Home Assistant in between does no harm.
 
 1. Create a toggle helper, for example "Start dishwasher when nobody is home":
 
@@ -91,6 +91,8 @@ The card shows what is set on the dishwasher – program, options and delayed st
    ```
 
 The dishwasher needs remote start allowed and a closed door. If something is missing when it is time to start, the automation says why instead of failing silently.
+
+Home Assistant does not update imported blueprints by itself: to get a newer version, open **Settings → Automations & scenes → Blueprints** and choose **Re-import blueprint** in its menu. Your automation and its settings stay.
 
 ## Preselect when switched on
 
