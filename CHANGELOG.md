@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.9
+- The card only changes what is different instead of redrawing everything: no lost taps, the keyboard keeps its place, the progress bar glides
+- A drop-down that is open or closed without a choice no longer stops the rest of the card
+- "Really cancel?" is gone when you come back to the view; before, one tap could then cancel the program
+- Delayed start: a time set elsewhere shows as it is (e.g. 45 min), and a time picked just before leaving the view is sent
+- An unknown program shows as "–", so every program can be picked
+- An error message goes away with the next action
+- Row: a tap on the button that is waiting no longer opens the details
+
 ## 0.1.8
 - "Start when nobody is home" blueprint: an armed start survives a restart of Home Assistant (re-import the blueprint to get it)
 - Same blueprint: starting the dishwasher by hand switches the helper off, so it does not start again later

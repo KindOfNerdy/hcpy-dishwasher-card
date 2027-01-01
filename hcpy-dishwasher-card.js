@@ -7,7 +7,7 @@
  * only from the Home Assistant theme.
  */
 
-const CARD_VERSION = "0.1.8";
+const CARD_VERSION = "0.1.9";
 const MODES = ["full", "row"];
 const PARTS = ["options", "program", "hints", "door", "care", "settings", "controls"];
 
@@ -370,6 +370,52 @@ const humanize = (raw) => {
   return s.charAt(0).toUpperCase() + s.slice(1).toLowerCase();
 };
 
+// ---- redrawing ------------------------------------------------------------
+
+// card-mod puts its own element into the card
+const drop = (el) => el.localName !== "card-mod" && el.remove();
+const alike = (a, b) => a.nodeName === b.nodeName && a.getAttribute?.("key") === b.getAttribute?.("key");
+
+// Makes the content of `box` the same as that of `next` and keeps every element that stays.
+// A card built anew on every change flickers, loses taps and makes the page jump. An element
+// that may come or go tells with `key` which one it is. `inUse` is the drop-down the user is
+// busy with; it is left alone.
+function morph(box, next, inUse) {
+  let old = box.firstChild;
+  for (const el of [...next.childNodes]) {
+    let hit = old;
+    // text only counts right here: the spaces behind a button must not skip that button
+    while (hit && !alike(hit, el)) hit = el.nodeType === Node.ELEMENT_NODE ? hit.nextSibling : null;
+    if (!hit) {
+      box.insertBefore(el, old);
+      continue;
+    }
+    while (old !== hit) {
+      const gone = old;
+      old = old.nextSibling;
+      drop(gone);
+    }
+    old = hit.nextSibling;
+    if (hit === inUse) continue;
+    if (hit.nodeType !== Node.ELEMENT_NODE) {
+      if (hit.nodeValue !== el.nodeValue) hit.nodeValue = el.nodeValue;
+      continue;
+    }
+    // elements of Home Assistant may have added something of their own
+    const foreign = el.localName.includes("-");
+    if (!foreign) for (const { name } of [...hit.attributes]) if (!el.hasAttribute(name)) hit.removeAttribute(name);
+    for (const { name, value } of el.attributes) if (hit.getAttribute(name) !== value) hit.setAttribute(name, value);
+    if (!foreign || el.firstChild) morph(hit, el, inUse);
+    // what was picked does not follow the attributes
+    if (hit.localName === "select" && hit.selectedIndex !== el.selectedIndex) hit.selectedIndex = el.selectedIndex;
+  }
+  while (old) {
+    const gone = old;
+    old = old.nextSibling;
+    drop(gone);
+  }
+}
+
 class DishwasherCard extends HTMLElement {
   constructor() {
     super();
@@ -405,13 +451,15 @@ class DishwasherCard extends HTMLElement {
       if (act === "care-program") this._chooseProgram("MachineCare");
       if (act === "pre-opt") this._togglePreselectOption(el.dataset.opt);
       // the machine answers a switch within seconds; options a program does not allow it ignores silently
-      if (act === "toggle")
+      // it changed by itself under the finger: a tap would do the opposite of what was meant
+      if (act === "toggle" && !(e.detail && this._pressedAt !== el.ariaChecked))
         this._press(entity, entity, "homeassistant", "toggle", { entity_id: entity }, { wait: SWITCH_WAIT_MS, ignored: "not_taken" });
       if (act === "ack") this._ack(el.dataset.hint);
       if (act === "more") this._moreInfo(entity);
     });
     // row: hold action after half a second, Enter/Space as tap
     this.shadowRoot.addEventListener("pointerdown", (e) => {
+      this._pressedAt = e.target.closest("[data-act]")?.ariaChecked;
       const tile = e.target.closest("[data-tap]");
       if (!tile || e.target.closest("[data-act]") || !this._config.hold_action) return;
       this._held = false;
@@ -425,7 +473,7 @@ class DishwasherCard extends HTMLElement {
       this.shadowRoot.addEventListener(ev, () => clearTimeout(this._holdTimer), true);
     }
     this.shadowRoot.addEventListener("change", (e) => {
-      // a picked drop-down lets go at once: while it has focus the card holds still (see focusin)
+      // a picked drop-down lets go at once: while it has focus it is not redrawn (see _draw)
       const picked = e.target;
       if (picked.matches?.("select")) setTimeout(() => picked.blur(), 0);
       if (e.target.matches?.("select[data-act='program']") && e.target.value) this._chooseProgram(e.target.value);
@@ -438,15 +486,10 @@ class DishwasherCard extends HTMLElement {
         this._setDelay(Number(e.target.value) || 0);
       }
     });
-    // keep the card still while the program drop-down is open
-    this.shadowRoot.addEventListener("focusin", (e) => {
-      if (e.target.matches?.("select")) this._hold = true;
-    });
-    this.shadowRoot.addEventListener("focusout", () => {
-      this._hold = false;
-      setTimeout(() => this._refresh(), 0);
-    });
+    this.shadowRoot.addEventListener("focusout", () => setTimeout(() => this._refresh(), 0));
     this.shadowRoot.addEventListener("keydown", (e) => {
+      // a held key presses a button once, else it would ask and cancel in one go
+      if (e.repeat && e.key === "Enter" && e.target.matches?.("button")) e.preventDefault();
       const tile = e.target.matches?.("[data-tap]") ? e.target : null;
       if (tile && (e.key === "Enter" || e.key === " ")) {
         e.preventDefault();
@@ -529,9 +572,15 @@ class DishwasherCard extends HTMLElement {
     this._update();
   }
 
+  connectedCallback() {
+    this._refresh();
+  }
+
   disconnectedCallback() {
     clearTimeout(this._confirmTimer);
-    clearTimeout(this._delayTimer);
+    this._confirm = false;
+    // a delayed start picked a moment ago is not lost
+    if (this._delayTimer) this._writeDelay();
   }
 
   _refresh() {
@@ -841,18 +890,23 @@ class DishwasherCard extends HTMLElement {
     const id = this._dev?.e.delay_set;
     if (!id) return;
     this._delayPending = min;
+    this._error = "";
     this._refresh();
     clearTimeout(this._delayTimer);
     this._delayTimer = setTimeout(() => this._writeDelay(), 800);
   }
 
   async _writeDelay() {
+    clearTimeout(this._delayTimer);
+    this._delayTimer = null;
     const id = this._dev?.e.delay_set;
     const min = this._delayPending;
     if (!id || min == null) return;
     try {
       await this._hass.callService("number", "set_value", { entity_id: id, value: min * 60 });
-      if (!(await this._waitFor(() => this._num("delay_set") === min * 60, 5000))) this._error = this._t("not_taken");
+      const taken = await this._waitFor(() => this._num("delay_set") === min * 60, 5000);
+      // out of the page the card gets no states, so it cannot tell
+      if (!taken && this.isConnected) this._error = this._t("not_taken");
     } catch (err) {
       this._error = this._t("error", { msg: err?.message || err });
     }
@@ -876,10 +930,7 @@ class DishwasherCard extends HTMLElement {
     try {
       await this._applyStartOptions();
       // a delayed start picked a moment ago may still be on its way
-      if (this._delayPending != null) {
-        clearTimeout(this._delayTimer);
-        await this._writeDelay();
-      }
+      if (this._delayPending != null) await this._writeDelay();
       await this._hass.callService("select", "select_option", { entity_id: e.active, option: program });
     } catch (err) {
       this._release("start");
@@ -917,7 +968,7 @@ class DishwasherCard extends HTMLElement {
   // ---- rendering -------------------------------------------------------------
 
   _update() {
-    if (!this._config || this._hold) return;
+    if (!this._config) return;
     const hass = this._hass;
     const dev = this._discover();
     this._dev = dev;
@@ -944,17 +995,30 @@ class DishwasherCard extends HTMLElement {
     if (sig === this._sig) return;
     this._sig = sig;
 
-    const css = `<style>${this._css()}</style>`;
     if (!dev) {
-      this.shadowRoot.innerHTML = `${css}<ha-card class="${this._row ? "tile" : ""}"><div class="note">${this._t("no_device")}</div></ha-card>`;
+      this._draw(`<ha-card key="none" class="${this._row ? "tile" : ""}"><div class="note">${this._t("no_device")}</div></ha-card>`);
       return;
     }
     const view = this._view();
-    this.shadowRoot.innerHTML = css + (this._row ? this._renderTile(dev, view) : this._renderFull(dev, view));
+    this._draw(this._row ? this._renderTile(dev, view) : this._renderFull(dev, view));
+  }
+
+  // Style and container are made once; later draws only change what is different.
+  _draw(html) {
+    if (!this._box) {
+      const style = document.createElement("style");
+      style.textContent = this._css();
+      this._box = document.createElement("div");
+      this.shadowRoot.append(style, this._box);
+    }
+    const next = document.createElement("template");
+    next.innerHTML = html;
+    const active = this.shadowRoot.activeElement;
+    morph(this._box, next.content, active?.localName === "select" ? active : null);
   }
 
   _spinner() {
-    return `<ha-icon icon="mdi:loading" class="spin"></ha-icon>`;
+    return `<ha-icon key="spin" icon="mdi:loading" class="spin"></ha-icon>`;
   }
 
   // The one main button that fits now: switch on when off, start when ready,
@@ -973,7 +1037,7 @@ class DishwasherCard extends HTMLElement {
     const busy = !!this._busy.abort;
     const ask = this._confirm;
     const label = this._t(ask ? "abort_confirm" : "abort");
-    return `<button class="main ${ask ? "ask" : ""}" data-act="abort" ${busy ? "disabled" : ""} title="${esc(label)}" aria-label="${esc(label)}">
+    return `<button key="abort" class="main ${ask ? "ask" : ""}" data-act="abort" ${busy ? "disabled" : ""} title="${esc(label)}" aria-label="${esc(label)}">
       ${busy ? this._spinner() : `<ha-icon icon="mdi:${ask ? "help" : "stop"}"></ha-icon>`}</button>`;
   }
 
@@ -987,7 +1051,7 @@ class DishwasherCard extends HTMLElement {
   _btn(act, icon, label, cls, entity = "") {
     const busy = !!this._busy[act];
     const text = this._t(label);
-    return `<button class="main ${cls}" data-act="${act}" ${entity ? `data-entity="${esc(entity)}"` : ""} ${busy ? "disabled" : ""}
+    return `<button key="${act}" class="main ${cls}" data-act="${act}" ${entity ? `data-entity="${esc(entity)}"` : ""} ${busy ? "disabled" : ""}
       title="${esc(text)}" aria-label="${esc(text)}">${busy ? this._spinner() : `<ha-icon icon="${esc(icon)}"></ha-icon>`}</button>`;
   }
 
@@ -1019,14 +1083,14 @@ class DishwasherCard extends HTMLElement {
     const on = st.state === "on";
     const busy = !!this._busy[id];
     const sym = busy ? this._spinner() : `<ha-icon icon="${esc(icon || `mdi:${on ? "check" : "plus"}`)}"></ha-icon>`;
-    return `<button class="chip toggle ${on ? "on" : ""}" data-act="toggle" data-entity="${esc(id)}" role="switch"
+    return `<button key="${esc(id)}" class="chip toggle ${on ? "on" : ""}" data-act="toggle" data-entity="${esc(id)}" role="switch"
       aria-checked="${on}" ${busy ? "disabled" : ""}>${sym}${esc(label)}</button>`;
   }
 
   _renderFull(dev, view) {
     const color = this._statusColor(view);
     const head = `
-      <div class="head">
+      <div class="head" key="head">
         ${this._icon(view)}
         <div class="text">
           <div class="name">${esc(dev.name)}</div>
@@ -1040,7 +1104,7 @@ class DishwasherCard extends HTMLElement {
     // ready: what to start and when, or what is missing to start it
     // program and delayed start can be chosen while ready and while off (the start then switches it on)
     const setup = this._controls && this._shows("program") && (view.state === "Ready" || view.off) ? this._setupRow(dev) : "";
-    const startHint = view.startHint && this._controls ? `<div class="start-hint"><ha-icon icon="mdi:information-outline"></ha-icon>${this._t(view.startHint)}</div>` : "";
+    const startHint = view.startHint && this._controls ? `<div class="start-hint" key="start-hint"><ha-icon icon="mdi:information-outline"></ha-icon>${this._t(view.startHint)}</div>` : "";
 
     // chips only where something can be set: the options before a start (while
     // running they are part of the description line), on-demand while it runs
@@ -1069,7 +1133,7 @@ class DishwasherCard extends HTMLElement {
     }
     // display only: just the notes ("Sped up"), no switches
     const shown = this._controls ? chips : chips.filter((c) => c.startsWith('<span class="tag"'));
-    const chipRow = shown.some(Boolean) ? `<div class="chips">${shown.join("")}</div>` : "";
+    const chipRow = shown.some(Boolean) ? `<div class="chips" key="chips">${shown.join("")}</div>` : "";
 
     const hints = this._hints()
       .map((h) => {
@@ -1080,21 +1144,21 @@ class DishwasherCard extends HTMLElement {
               ${busy ? this._spinner() : this._t("ack")}</button>`
           : "";
         // errors and warnings stand out; reminders are quiet rows
-        return `<div class="hint ${h.level === "info" ? "quiet" : ""}" style="--hint:${HINT_COLOR[h.level]}"><ha-icon icon="${h.icon}"></ha-icon><span>${esc(text)}</span>${ack}</div>`;
+        return `<div class="hint ${h.level === "info" ? "quiet" : ""}" key="${h.name}" style="--hint:${HINT_COLOR[h.level]}"><ha-icon icon="${h.icon}"></ha-icon><span>${esc(text)}</span>${ack}</div>`;
       })
       .join("");
-    const hintBox = hints ? `<div class="hints">${hints}</div>` : "";
-    const err = this._error ? `<div class="msg" role="alert">${esc(this._error)}</div>` : "";
+    const hintBox = hints ? `<div class="hints" key="hints">${hints}</div>` : "";
+    const err = this._error ? `<div class="msg" key="msg" role="alert">${esc(this._error)}</div>` : "";
     const folds = view.offline ? "" : this._careFold(view) + this._settingsFold(view);
     // the message sits right below the head, next to the controls it is about, so it is seen on a small screen too
-    return `<ha-card><div class="dev">${head}${err}${startHint}${setup}${chipRow}${hintBox}${folds}</div></ha-card>`;
+    return `<ha-card key="full"><div class="dev">${head}${err}${startHint}${setup}${chipRow}${hintBox}${folds}</div></ha-card>`;
   }
 
   // A fold: closed by default, a clickable title row.
   _fold(key, title, inner) {
     if (!inner) return "";
     const open = !!this._open[key];
-    return `<div class="fold">
+    return `<div class="fold" key="${key}">
       <button class="fold-toggle" data-act="fold" data-fold="${key}" aria-expanded="${open}">
         <span>${title}</span><ha-icon icon="mdi:chevron-${open ? "up" : "down"}"></ha-icon></button>
       ${open ? `<div class="fold-body">${inner}</div>` : ""}</div>`;
@@ -1151,7 +1215,7 @@ class DishwasherCard extends HTMLElement {
       if (!st || OFF.includes(st.state) || !options?.length) return "";
       const id = st.entity_id;
       const wait = !!this._busy[id];
-      return `<label class="setting"><span>${this._t(role)}</span>
+      return `<label class="setting" key="${role}"><span>${this._t(role)}</span>
         <select data-act="setting" data-entity="${esc(id)}" ${busy || wait ? "disabled" : ""} aria-label="${esc(this._t(role))}">
           ${options.map((o) => `<option value="${esc(o)}" ${st.state === o ? "selected" : ""}>${esc(this._settingLabel(o))}</option>`).join("")}
         </select></label>`;
@@ -1183,6 +1247,8 @@ class DishwasherCard extends HTMLElement {
     const next = { ...cur, ...change };
     // every option is either switched on or off, so the automation sets all of them
     next.off = OPTIONS.filter((o) => !next.on.includes(o));
+    this._error = "";
+    this._refresh();
     try {
       await this._hass.callService("input_text", "set_value", { entity_id: id, value: JSON.stringify(next) });
     } catch (err) {
@@ -1203,8 +1269,7 @@ class DishwasherCard extends HTMLElement {
     if (!cfg) return "";
     const options = this._st("selected")?.attributes?.options || [];
     const program = `<select data-act="pre-program" aria-label="${this._t("program")}">
-        ${cfg.program ? "" : `<option value="" selected>–</option>`}
-        ${options.map((o) => `<option value="${esc(o)}" ${cfg.program === o ? "selected" : ""}>${esc(this._programName(o))}</option>`).join("")}
+        ${this._programOptions(options, cfg.program)}
       </select>`;
     const chips = OPTIONS.filter((o) => this._dev.e[`opt_${o}`])
       .map((o) => {
@@ -1217,11 +1282,19 @@ class DishwasherCard extends HTMLElement {
       <div class="pre-hint">${this._t("preselect_hint")}</div>${program}<div class="chips">${chips}</div></div>`;
   }
 
-  // Middle of the delayed-start stepper: a native picker (a wheel on iOS) in DELAY_STEP_MIN steps.
+  // Without a known program it shows "–", so that every program can be picked.
+  _programOptions(options, current) {
+    const none = options.includes(current) ? "" : `<option value="" selected>–</option>`;
+    return none + options.map((o) => `<option value="${esc(o)}" ${current === o ? "selected" : ""}>${esc(this._programName(o))}</option>`).join("");
+  }
+
+  // Middle of the delayed-start stepper: a native picker (a wheel on iOS) in DELAY_STEP_MIN steps,
+  // plus the time set elsewhere if it lies in between.
   _delayPick(d) {
     const label = (m) => (m ? this._t("delay_in", { time: this._dur(m * 60), clock: this._clock(m * 60) }) : this._t("delay_now"));
-    const options = [];
-    for (let m = 0; m <= DELAY_MAX_MIN; m += DELAY_STEP_MIN) options.push(`<option value="${m}" ${m === d ? "selected" : ""}>${esc(label(m))}</option>`);
+    const times = new Set([d]);
+    for (let m = 0; m <= DELAY_MAX_MIN; m += DELAY_STEP_MIN) times.add(m);
+    const options = [...times].sort((a, b) => a - b).map((m) => `<option value="${m}" ${m === d ? "selected" : ""}>${esc(label(m))}</option>`);
     return `<select class="pick" data-act="delay-pick" aria-label="${this._t("delay_label")}">${options.join("")}</select>`;
   }
 
@@ -1233,7 +1306,7 @@ class DishwasherCard extends HTMLElement {
     const program = options.length
       ? `<label class="field"><span class="field-label">${this._t("program")}</span>
           <select data-act="program" ${busy ? "disabled" : ""} aria-label="${this._t("program")}">
-            ${options.map((o) => `<option value="${esc(o)}" ${sel.state === o ? "selected" : ""}>${esc(this._programName(o))}</option>`).join("")}
+            ${this._programOptions(options, sel.state)}
           </select></label>`
       : "";
     const d = this._delayValue();
@@ -1244,7 +1317,7 @@ class DishwasherCard extends HTMLElement {
           <button data-act="delay" data-dir="1" ${d >= DELAY_MAX_MIN ? "disabled" : ""} aria-label="${this._t("delay_more")}"><ha-icon icon="mdi:plus"></ha-icon></button>
         </div></div>`
       : "";
-    return program || delay ? `<div class="setup">${program}${delay}</div>` : "";
+    return program || delay ? `<div class="setup" key="setup">${program}${delay}</div>` : "";
   }
 
   // ---- row (mode: row) ------------------------------------------------------
@@ -1262,9 +1335,9 @@ class DishwasherCard extends HTMLElement {
     }
     if (view.startHint) line += ` · ${esc(this._t(view.startHint))}`;
     if (hint) line += ` · <span style="color:${HINT_COLOR[hint.level]}">${esc(this._t(`h_${hint.name}`))}</span>`;
-    const err = this._error ? `<div class="msg" role="alert">${esc(this._error)}</div>` : "";
+    const err = this._error ? `<div class="msg" key="msg" role="alert">${esc(this._error)}</div>` : "";
     return `
-      <ha-card class="tile" data-tap="${esc(dev.e.state)}" role="button" tabindex="0" aria-label="${esc(dev.name)}"><div class="t-in">
+      <ha-card key="row" class="tile" data-tap="${esc(dev.e.state)}" role="button" tabindex="0" aria-label="${esc(dev.name)}"><div class="t-in">
         ${this._icon(view)}
         <div class="text">
           <div class="r-name">${esc(dev.name)}</div>
@@ -1414,6 +1487,8 @@ class DishwasherCard extends HTMLElement {
       .tile .main.go { color: var(--primary-color); background: color-mix(in srgb, var(--primary-color) 20%, transparent); }
       .tile .main.ask { color: var(--error-color); background: color-mix(in srgb, var(--error-color) 20%, transparent); }
       .tile .main:focus-visible { outline-offset: 2px; }
+      /* a tap on the waiting button must not reach the row */
+      .tile .main[disabled] { pointer-events: auto; }
       .tile .main ha-icon { --mdc-icon-size: 20px; }
     `;
   }
